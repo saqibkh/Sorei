@@ -1,0 +1,93 @@
+name: GPU Simulator
+
+# Optional, non-required check. The hosted runners have no GPU, so the CUDA
+# tests in test/ are not run in CI today. This builds the test target and runs
+# it on a simulated NVIDIA H100 (https://github.com/pantheongpu/pantheonsim).
+# A simulator cannot reproduce hardware-specific behavior or timing, so this
+# complements runs on real GPUs and does not replace them.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "include/**"
+      - "sorei/**"
+      - "test/**"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-tests:
+    name: sorei_test (CUDA 13.0 and simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+          library-path: "false"
+
+      # The CMake files set the architecture to "native", which needs a GPU.
+      # 90-virtual embeds PTX only, which the simulator runs, and the simulator
+      # needs a shared CUDA runtime.
+      - name: Configure
+        run: |
+          sed -i 's/CMAKE_CUDA_ARCHITECTURES native/CMAKE_CUDA_ARCHITECTURES 90-virtual/' \
+            sorei/CMakeLists.txt test/CMakeLists.txt
+          cmake -S test -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-13.0 \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build
+        run: cmake --build build -j3
+
+      # The whole suite takes a few seconds in the simulator.
+      - name: Test
+        run: |
+          set +e
+          timeout -s KILL 30m vgpu run --gpu nvidia/h100 --counters build/sorei_test \
+            > >(tee test.out) 2> test.err
+          rc=$?
+          set -e
+          sleep 2
+          if [ $rc -ne 0 ]; then
+            tail -n 30 test.err
+            echo "::error::sorei_test exited with $rc"; exit 1
+          fi
+          # A wrong-architecture run can print a VirtualGPU error and still exit 0.
+          if grep -qE 'VirtualGPU error|no CUDA-capable|SKIP|skipped' test.out test.err; then
+            echo "::error::device problem or a skipped test"; exit 1
+          fi
+          if grep -qE '  FAIL($| )' test.out; then
+            echo "::error::a test failed"; exit 1
+          fi
+          grep -q '^  All 81 tests PASSED$' test.out
+          # The simulator logs one counters line per kernel launch.
+          echo "kernel launches: $(grep -c "\[vgpu\]\[counters\]" test.err)"
+          miss=
+          for k in adam_kernel bias_add_fwd_kernel bias_add_bwd_kernel mean_fwd_kernel mean_bwd_kernel \
+                   unary_fwd_kernel unary_bwd_kernel binary_fwd_kernel concat_fwd_kernel add_kernel set_kernel \
+                   softmax_cross_entropy_fwd_kernel softmax_cross_entropy_bwd_kernel; do
+            n=$(grep -cE "\[vgpu\]\[counters\] .*${k}" test.err || true)
+            echo "$k: $n"
+            [ "$n" -gt 0 ] || { echo "::error::no $k launch"; miss=1; }
+          done
+          [ -z "$miss" ]
